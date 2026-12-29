@@ -1,5 +1,5 @@
 <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>phyphox 3D Motion Viewer</title>
-<meta name="claude:search" content="Browser app that loads a phyphox export (Excel, zip with CSV or binary files) from your own computer and shows the phone's rotation and estimated path in 3D. Orientation is fused from gyroscope, accelerometer and magnetometer with a Mahony-type filter, all computed locally in the browser. Similar to an IMU orientation viewer.">
+<meta name="claude:search" content="Browser app that loads a phyphox export (Excel, zip with CSV or binary files) from your own computer and shows the phone's rotation and estimated path in 3D. Orientation is integrated from the gyroscope, starting from the accelerometer and magnetometer reading, all computed locally in the browser. Similar to an IMU orientation viewer.">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <style>:root{--bg:#f5f4f0;--fg:#1c1c1a;--mut:#6b6a64;--card:#fff;--ac:#d9622b;--ln:#d8d6cf}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#1b1b19;--fg:#ecebe6;--mut:#9b9a93;--card:#2a2a27;--ac:#f08a52;--ln:#3d3d39}}
@@ -20,14 +20,9 @@ details{margin:2px 0 6px}summary{cursor:pointer;color:var(--mut);font-size:13px}
 <button id="pl" disabled>Pause</button><input type="range" id="s" min="0" max="1000" value="0"><span id="t">0.00 s</span>
 <select id="v"><option value="1">1×</option><option value="0.5" selected>0.5×</option><option value="0.25">0.25×</option></select></div>
 <div id="msg">No file loaded. Everything is computed locally in your browser; the file is not uploaded.</div>
-<details><summary>Filter settings</summary>
-<label><span>Correction gain k<sub>p</sub></span><input type="range" id="kp" min="0" max="3" step="0.05" value="0.6"><b id="kpv"></b></label>
-<label><span>Accel. weighting</span><select id="wm"><option value="new" selected>Residual-based (new)</option><option value="old">Magnitude only (old)</option></select></label>
-<label><span>Residual tolerance σ<sub>a</sub></span><input type="range" id="gt" min="0.25" max="5" step="0.25" value="1.5"><b id="gtv"></b></label>
-<label><span>Minimum weight</span><input type="range" id="gw" min="0" max="0.5" step="0.01" value="0.02"><b id="gwv"></b></label>
-<label><span>Magnetometer weight</span><input type="range" id="mw" min="0" max="1.5" step="0.1" value="0.5"><b id="mwv"></b></label>
+<details><summary>Settings</summary>
 <label><span>Estimate position</span><input type="checkbox" id="pos" checked style="flex:0"></label>
-<small>Residual weighting compares the measured acceleration with the gravity predicted by the current orientation; a large difference means the phone is accelerating, so the accelerometer is trusted less (also for sideways motion). k<sub>p</sub> = 0 means gyroscope only (drifts). Position is a drift-corrected double integration: trust the shape, not the size.</small></details>
+<small>Orientation is the integrated gyroscope rate, starting from the orientation given by accelerometer and magnetometer at the beginning. Position is a drift-corrected double integration: trust the shape, not the size.</small></details>
 <small>Drag to rotate the view. Compass (E/N/Up) is fixed to the world; red/green/blue arrows are the phone's x/y/z axes.</small></div></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
@@ -61,17 +56,15 @@ let RAW=null,RES=null;
 function compute(){if(!RAW)return;const dt=.01,t0=Math.max(RAW.A[0][0],RAW.G[0][0],RAW.M[0][0]),t1=Math.min(...['A','G','M'].map(k=>RAW[k][RAW[k].length-1][0]));
 if(t1-t0<.2)throw new Error('The three sensors do not overlap in time.');
 const N=Math.floor((t1-t0)/dt),ts=Array.from({length:N},(_,i)=>t0+i*dt),a=interp(RAW.A,ts),g=interp(RAW.G,ts),m=interp(RAW.M,ts);
-const kp=+$('kp').value,gt=+$('gt').value,gw=+$('gw').value,mw=+$('mw').value,n0=Math.min(20,N),old=$('wm').value=='old',wf=(a,vu)=>old?(Math.abs(nm(a)-G)<2.5?1:.15):Math.max(gw,(r=>Math.exp(-r*r))(Math.hypot(a[0]-G*vu[0],a[1]-G*vu[1],a[2]-G*vu[2])/gt));
+const n0=Math.min(20,N);
 const mean=A=>[0,1,2].map(k=>A.slice(0,n0).reduce((s,v)=>s+v[k],0)/n0),u=un(mean(a)),e=un(cr(mean(m),u)),nn=cr(u,e);
-let q=qOf([e,nn,u]);const Q=[];let ws=0;
-for(let i=0;i<N;i++){const R=Rm(q),vu=R[2],an=un(a[i]),w=wf(a[i],vu);ws+=w;let ex=cr(an,vu).map(x=>x*w);
-const h=mv(R,m[i]),bh=Math.hypot(h[0],h[1]),bz=h[2],wv=[0,1,2].map(j=>R[1][j]*bh+R[2][j]*bz),mc=cr(un(m[i]),un(wv));ex=ex.map((x,k)=>x+mw*mc[k]);
-const om=[0,1,2].map(k=>g[i][k]+kp*ex[k]),dq=qm(q,[0,...om]);q=q.map((x,k)=>x+.5*dt*dq[k]);const l=Math.hypot(...q);q=q.map(x=>x/l);Q.push(q)}
+let q=qOf([e,nn,u]);const Q=[];
+for(let i=0;i<N;i++){const dq=qm(q,[0,...g[i]]);q=q.map((x,k)=>x+.5*dt*dq[k]);const l=Math.hypot(...q);q=q.map(x=>x/l);Q.push(q)}
 let P=Q.map(()=>[0,0,0]);
 if($('pos').checked){const v=[];let s=[0,0,0];for(let i=0;i<N;i++){const l=mv(Rm(Q[i]),a[i]);l[2]-=G;s=s.map((x,k)=>x+l[k]*dt);v.push(s)}
 const vn=v.map((x,i)=>x.map((y,k)=>y-i/(N-1)*v[N-1][k]));let p=[0,0,0];const pp=[];for(let i=0;i<N;i++){p=p.map((x,k)=>x+vn[i][k]*dt);pp.push(p)}
 P=pp.map((x,i)=>x.map((y,k)=>y-i/(N-1)*pp[N-1][k]-0))}
-RES={dt,t0,N,Q,P,A:a.map(nm),g0:nm(mean(a)),W:ws/N}}
+RES={dt,t0,N,Q,P,A:a.map(nm),g0:nm(mean(a))}}
 /* ---------- 3D scene ---------- */
 const cv=$('c'),R3=new THREE.WebGLRenderer({canvas:cv,antialias:true,alpha:true}),sc=new THREE.Scene(),cam=new THREE.PerspectiveCamera(45,1,.1,80);
 sc.add(new THREE.AmbientLight(0xffffff,.7));const dl=new THREE.DirectionalLight(0xffffff,.8);dl.position.set(2,4,3);sc.add(dl);
@@ -100,8 +93,8 @@ $('s').value=T/dur*1000;$('t').textContent=(RES.t0+T).toFixed(2)+' s'}
 cam.position.set(ctr.x+dist*Math.sin(az)*Math.cos(el),ctr.y+dist*Math.sin(el),ctr.z+dist*Math.cos(az)*Math.cos(el));cam.lookAt(ctr);R3.render(sc,cam);requestAnimationFrame(frame)}requestAnimationFrame(frame);
 /* ---------- UI ---------- */
 function recompute(){try{compute();build();const w=Math.abs(RES.g0-G)>2?' Warning: mean |a| at start is '+RES.g0.toFixed(1)+' m/s², expected about 9.8. Is this "acceleration without g"? Use the plain accelerometer.':'';
-msg(RES.N+' samples at 100 Hz, '+((RES.N-1)*RES.dt).toFixed(1)+' s. Mean accelerometer weight '+(RES.W*100).toFixed(0)+'%.'+w,!!w)}catch(e){msg(e.message,1)}}
-['kp','gt','gw','mw'].forEach(i=>{const f=()=>$(i+'v').textContent=(+$(i).value).toString();f();$(i).oninput=()=>{f();recompute()}});$('pos').onchange=recompute;$('wm').onchange=recompute;
+msg(RES.N+' samples at 100 Hz, '+((RES.N-1)*RES.dt).toFixed(1)+' s. '+w,!!w)}catch(e){msg(e.message,1)}}
+$('pos').onchange=recompute;
 async function load(file){try{msg('Reading '+file.name+'…');RAW=await parse(file);T=0;recompute()}catch(e){msg(e.message,1)}}
 $('fi').onchange=e=>e.target.files[0]&&load(e.target.files[0]);
 addEventListener('dragover',e=>e.preventDefault());addEventListener('drop',e=>{e.preventDefault();e.dataTransfer.files[0]&&load(e.dataTransfer.files[0])});
