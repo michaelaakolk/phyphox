@@ -1,0 +1,101 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>phyphox 3D Motion Viewer</title>
+<meta name="claude:search" content="Browser app that loads a phyphox export (Excel, zip with CSV or binary files) from your own computer and shows the phone's rotation and estimated path in 3D. Orientation is integrated from the gyroscope, starting from the accelerometer and magnetometer reading, all computed locally in the browser. Similar to an IMU orientation viewer.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>:root{--bg:#f5f4f0;--fg:#1c1c1a;--mut:#6b6a64;--card:#fff;--ac:#d9622b;--ln:#d8d6cf}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#1b1b19;--fg:#ecebe6;--mut:#9b9a93;--card:#2a2a27;--ac:#f08a52;--ln:#3d3d39}}
+:root[data-theme="dark"]{--bg:#1b1b19;--fg:#ecebe6;--mut:#9b9a93;--card:#2a2a27;--ac:#f08a52;--ln:#3d3d39}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:15px system-ui,sans-serif}
+:root{padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+#app{display:flex;flex-direction:column;height:100%}#cw{position:relative;flex:1;min-height:180px}#c{width:100%;height:100%;display:block;touch-action:none}
+#drop{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;color:var(--mut);pointer-events:none}
+#p{background:var(--card);padding:10px 14px;border-top:1px solid var(--ln);max-height:48%;overflow:auto}
+.r{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+button,.b{background:var(--ac);color:#fff;border:0;border-radius:8px;padding:8px 14px;font-size:15px;cursor:pointer}
+select{background:var(--bg);color:var(--fg);border:1px solid var(--ln);border-radius:8px;padding:7px}
+input[type=range]{flex:1;min-width:90px;accent-color:var(--ac)}small,#msg{color:var(--mut);font-size:13px}#msg.err{color:#d33}
+label{display:flex;gap:8px;align-items:center;width:100%;font-size:13px;color:var(--mut)}label span{width:112px}label b{width:42px;text-align:right;color:var(--fg)}
+details{margin:2px 0 6px}summary{cursor:pointer;color:var(--mut);font-size:13px}input[type=file]{display:none}</style></head><body><div id="app">
+<div id="cw"><canvas id="c"></canvas><div id="drop"><div><b style="font-size:18px;color:var(--fg)">Choose or drop a phyphox export</b><br>Excel (.xlsx), zip with CSV or binary files<br>needs gyroscope + accelerometer + magnetometer</div></div></div>
+<div id="p"><div class="r"><label class="b" style="width:auto;color:#fff;gap:0"><input type="file" id="fi" accept=".xlsx,.xls,.zip,.csv,.tsv,.txt">Open file…</label>
+<button id="pl" disabled>Pause</button><input type="range" id="s" min="0" max="1000" value="0"><span id="t">0.00 s</span>
+<select id="v"><option value="1">1×</option><option value="0.5" selected>0.5×</option><option value="0.25">0.25×</option></select></div>
+<div id="msg">No file loaded. Everything is computed locally in your browser; the file is not uploaded.</div>
+<details><summary>Settings</summary>
+<label><span>Estimate position</span><input type="checkbox" id="pos" checked style="flex:0"></label>
+<small>Orientation is the integrated gyroscope rate, starting from the orientation given by accelerometer and magnetometer at the beginning. Position is a drift-corrected double integration: trust the shape, not the size.</small></details>
+<small>Drag to rotate the view. Compass (E/N/Up) is fixed to the world; red/green/blue arrows are the phone's x/y/z axes.</small></div></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script>
+const $=i=>document.getElementById(i),V3=THREE.Vector3,G=9.81;
+const cr=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],nm=a=>Math.hypot(a[0],a[1],a[2]),un=a=>{const n=nm(a)||1;return a.map(x=>x/n)};
+const msg=(t,e)=>{$('msg').textContent=t;$('msg').className=e?'err':''};
+/* ---------- parsing ---------- */
+function table(txt){const rows=[];for(const l of txt.split(/\r?\n/)){const c=l.split(/[\t;,]/).map(Number);if(c.length>=4&&c.slice(0,4).every(isFinite)&&l.trim())rows.push(c.slice(0,4))}return rows}
+function pick(name){name=name.toLowerCase();if(/without|linear|uncal|gravity/.test(name))return null;return /accel|acc/.test(name)&&!/gyr|mag/.test(name)?'A':/gyro|gyr/.test(name)?'G':/magnet|mag/.test(name)?'M':null}
+async function parse(file){const buf=await file.arrayBuffer(),n=file.name.toLowerCase(),out={};
+if(/\.xlsx?$/.test(n)){const wb=XLSX.read(buf);for(const s of wb.SheetNames){const k=pick(s);if(k&&!out[k])out[k]=XLSX.utils.sheet_to_json(wb.Sheets[s],{header:1}).map(r=>r.slice(0,4).map(Number)).filter(r=>r.length==4&&r.every(isFinite))}}
+else if(/\.zip$/.test(n)){const z=await JSZip.loadAsync(buf),names=Object.keys(z.files).filter(x=>!z.files[x].dir);
+const bin=x=>names.find(f=>f.toLowerCase().endsWith('/'+x+'.bin')||f.toLowerCase()===x+'.bin');
+if(bin('acc_time')){const rd=async x=>new Float64Array(await z.files[bin(x)].async('arraybuffer'));
+for(const [k,p,ax] of [['A','acc','acc'],['G','gyr','gyr'],['M','mag','mag']]){if(!bin(p+'_time'))continue;const [t,x,y,zz]=await Promise.all([rd(p+'_time'),rd(ax+'X'),rd(ax+'Y'),rd(ax+'Z')]);const L=Math.min(t.length,x.length,y.length,zz.length);out[k]=Array.from({length:L},(_,i)=>[t[i],x[i],y[i],zz[i]])}}
+else for(const f of names){const k=pick(f.split('/').pop());if(k&&/\.(csv|tsv|txt)$/i.test(f)&&!out[k])out[k]=table(await z.files[f].async('string'))}}
+else{const txt=new TextDecoder().decode(buf);for(const b of txt.split('## Sheet:').slice(1)){const [h,...r]=b.split('\n'),k=pick(h.trim());if(k)out[k]=table(r.join('\n'))}}
+for(const k of'AGM')if(!out[k]||out[k].length<20)throw new Error('Missing or too short: '+{A:'accelerometer',G:'gyroscope',M:'magnetometer'}[k]+'. Found: '+Object.keys(out).join(', ')+'.');return out}
+/* ---------- processing ---------- */
+function interp(D,ts){const o=[];let j=0;for(const t of ts){while(j<D.length-2&&D[j+1][0]<t)j++;const a=D[j],b=D[j+1],w=Math.min(1,Math.max(0,(t-a[0])/((b[0]-a[0])||1)));o.push([1,2,3].map(k=>a[k]+(b[k]-a[k])*w))}return o}
+const Rm=q=>{const[w,x,y,z]=q;return[[1-2*(y*y+z*z),2*(x*y-w*z),2*(x*z+w*y)],[2*(x*y+w*z),1-2*(x*x+z*z),2*(y*z-w*x)],[2*(x*z-w*y),2*(y*z+w*x),1-2*(x*x+y*y)]]};
+const mv=(R,v)=>R.map(r=>r[0]*v[0]+r[1]*v[1]+r[2]*v[2]);
+function qOf(R){const t=R[0][0]+R[1][1]+R[2][2];let s;if(t>0){s=2*Math.sqrt(1+t);return[s/4,(R[2][1]-R[1][2])/s,(R[0][2]-R[2][0])/s,(R[1][0]-R[0][1])/s]}
+if(R[0][0]>R[1][1]&&R[0][0]>R[2][2]){s=2*Math.sqrt(1+R[0][0]-R[1][1]-R[2][2]);return[(R[2][1]-R[1][2])/s,s/4,(R[0][1]+R[1][0])/s,(R[0][2]+R[2][0])/s]}
+if(R[1][1]>R[2][2]){s=2*Math.sqrt(1+R[1][1]-R[0][0]-R[2][2]);return[(R[0][2]-R[2][0])/s,(R[0][1]+R[1][0])/s,s/4,(R[1][2]+R[2][1])/s]}
+s=2*Math.sqrt(1+R[2][2]-R[0][0]-R[1][1]);return[(R[1][0]-R[0][1])/s,(R[0][2]+R[2][0])/s,(R[1][2]+R[2][1])/s,s/4]}
+const qm=(p,q)=>[p[0]*q[0]-p[1]*q[1]-p[2]*q[2]-p[3]*q[3],p[0]*q[1]+p[1]*q[0]+p[2]*q[3]-p[3]*q[2],p[0]*q[2]-p[1]*q[3]+p[2]*q[0]+p[3]*q[1],p[0]*q[3]+p[1]*q[2]-p[2]*q[1]+p[3]*q[0]];
+let RAW=null,RES=null;
+function compute(){if(!RAW)return;const dt=.01,t0=Math.max(RAW.A[0][0],RAW.G[0][0],RAW.M[0][0]),t1=Math.min(...['A','G','M'].map(k=>RAW[k][RAW[k].length-1][0]));
+if(t1-t0<.2)throw new Error('The three sensors do not overlap in time.');
+const N=Math.floor((t1-t0)/dt),ts=Array.from({length:N},(_,i)=>t0+i*dt),a=interp(RAW.A,ts),g=interp(RAW.G,ts),m=interp(RAW.M,ts);
+const n0=Math.min(20,N);
+const mean=A=>[0,1,2].map(k=>A.slice(0,n0).reduce((s,v)=>s+v[k],0)/n0),u=un(mean(a)),e=un(cr(mean(m),u)),nn=cr(u,e);
+let q=qOf([e,nn,u]);const Q=[];
+for(let i=0;i<N;i++){const dq=qm(q,[0,...g[i]]);q=q.map((x,k)=>x+.5*dt*dq[k]);const l=Math.hypot(...q);q=q.map(x=>x/l);Q.push(q)}
+let P=Q.map(()=>[0,0,0]);
+if($('pos').checked){const v=[];let s=[0,0,0];for(let i=0;i<N;i++){const l=mv(Rm(Q[i]),a[i]);l[2]-=G;s=s.map((x,k)=>x+l[k]*dt);v.push(s)}
+const vn=v.map((x,i)=>x.map((y,k)=>y-i/(N-1)*v[N-1][k]));let p=[0,0,0];const pp=[];for(let i=0;i<N;i++){p=p.map((x,k)=>x+vn[i][k]*dt);pp.push(p)}
+P=pp.map((x,i)=>x.map((y,k)=>y-i/(N-1)*pp[N-1][k]-0))}
+RES={dt,t0,N,Q,P,A:a.map(nm),g0:nm(mean(a))}}
+/* ---------- 3D scene ---------- */
+const cv=$('c'),R3=new THREE.WebGLRenderer({canvas:cv,antialias:true,alpha:true}),sc=new THREE.Scene(),cam=new THREE.PerspectiveCamera(45,1,.1,80);
+sc.add(new THREE.AmbientLight(0xffffff,.7));const dl=new THREE.DirectionalLight(0xffffff,.8);dl.position.set(2,4,3);sc.add(dl);
+const ph=new THREE.Group();ph.add(new THREE.Mesh(new THREE.BoxGeometry(.75,1.5,.09),new THREE.MeshStandardMaterial({color:0x33363b})));
+const scr=new THREE.Mesh(new THREE.PlaneGeometry(.67,1.4),new THREE.MeshBasicMaterial({color:0x4a90d9}));scr.position.z=.046;ph.add(scr);
+const cm=new THREE.Mesh(new THREE.CylinderGeometry(.06,.06,.02,24),new THREE.MeshBasicMaterial({color:0xd9622b}));cm.rotation.x=Math.PI/2;cm.position.set(-.2,.6,-.05);ph.add(cm);
+[[1,0,0,0xe24b4a],[0,1,0,0x3fae5a],[0,0,1,0x3b7fe0]].forEach(([x,y,z,c])=>ph.add(new THREE.ArrowHelper(new V3(x,y,z),new V3(),1.1,c,.15,.1)));sc.add(ph);ph.visible=false;
+const gr=new THREE.GridHelper(8,16,0x888888,0x888888);gr.material.opacity=.3;gr.material.transparent=true;sc.add(gr);
+const wa=new THREE.Group();sc.add(wa);
+function lab(t,c){const k=document.createElement('canvas');k.width=k.height=128;const x=k.getContext('2d');x.fillStyle=c;x.font='bold 56px system-ui';x.textAlign='center';x.textBaseline='middle';x.fillText(t,64,64);const s=new THREE.Sprite(new THREE.SpriteMaterial({map:new THREE.CanvasTexture(k),depthTest:false}));s.scale.set(.9,.9,1);return s}
+[['E',1,0,0,0xe8b923],['N',0,0,-1,0x9b59b6],['Up',0,1,0,0x1abc9c]].forEach(([n,x,y,z,c])=>{const d=new V3(x,y,z);wa.add(new THREE.ArrowHelper(d,new V3(),2,c,.3,.18));const s=lab(n,'#'+c.toString(16).padStart(6,'0'));s.position.copy(d).multiplyScalar(2.45);wa.add(s)});
+let trail=null,ctr=new V3(),az=.6,el=.35,dist=8,PV=[];const S=2.2;
+function rs(){R3.setSize(cv.clientWidth,cv.clientHeight,false);cam.aspect=cv.clientWidth/cv.clientHeight;cam.updateProjectionMatrix()}addEventListener('resize',rs);rs();
+let dr=0,lx,ly;cv.onpointerdown=e=>{dr=1;lx=e.clientX;ly=e.clientY;cv.setPointerCapture(e.pointerId)};cv.onpointerup=()=>dr=0;
+cv.onpointermove=e=>{if(!dr)return;az-=(e.clientX-lx)*.01;el=Math.max(-1.4,Math.min(1.4,el+(e.clientY-ly)*.01));lx=e.clientX;ly=e.clientY};
+function build(){if(!RES)return;PV=RES.P.map(p=>new V3(p[0]*S,p[2]*S,-p[1]*S));if(trail){sc.remove(trail);trail.geometry.dispose()}
+trail=new THREE.Line(new THREE.BufferGeometry().setFromPoints(PV),new THREE.LineBasicMaterial({color:0xd9622b}));sc.add(trail);
+const bb=new THREE.Box3().setFromPoints(PV);bb.getCenter(ctr);const ext=Math.max(bb.max.x-bb.min.x,bb.max.y-bb.min.y,bb.max.z-bb.min.z);
+dist=Math.max(7,ext*1.8+4);const fy=Math.min(bb.min.y,0)-2.2;gr.position.set(ctr.x,fy,ctr.z);wa.position.set(ctr.x-3,fy,ctr.z+2.5);ph.visible=true;$('drop').style.display='none';$('pl').disabled=false}
+/* ---------- playback ---------- */
+let T=0,play=true,last=performance.now();
+$('pl').onclick=()=>{play=!play;$('pl').textContent=play?'Pause':'Play'};$('s').oninput=()=>{if(RES)T=$('s').value/1000*(RES.N-1)*RES.dt};
+function frame(now){const d=(now-last)/1000;last=now;if(RES){const dur=(RES.N-1)*RES.dt;if(play){T+=d*+$('v').value;if(T>=dur)T=0}
+const i=Math.min(RES.N-1,Math.round(T/RES.dt)),q=RES.Q[i];ph.quaternion.set(q[1],q[3],-q[2],q[0]);ph.position.copy(PV[i]);trail.geometry.setDrawRange(0,i+1);
+$('s').value=T/dur*1000;$('t').textContent=(RES.t0+T).toFixed(2)+' s'}
+cam.position.set(ctr.x+dist*Math.sin(az)*Math.cos(el),ctr.y+dist*Math.sin(el),ctr.z+dist*Math.cos(az)*Math.cos(el));cam.lookAt(ctr);R3.render(sc,cam);requestAnimationFrame(frame)}requestAnimationFrame(frame);
+/* ---------- UI ---------- */
+function recompute(){try{compute();build();const w=Math.abs(RES.g0-G)>2?' Warning: mean |a| at start is '+RES.g0.toFixed(1)+' m/s², expected about 9.8. Is this "acceleration without g"? Use the plain accelerometer.':'';
+msg(RES.N+' samples at 100 Hz, '+((RES.N-1)*RES.dt).toFixed(1)+' s. '+w,!!w)}catch(e){msg(e.message,1)}}
+$('pos').onchange=recompute;
+async function load(file){try{msg('Reading '+file.name+'…');RAW=await parse(file);T=0;recompute()}catch(e){msg(e.message,1)}}
+$('fi').onchange=e=>e.target.files[0]&&load(e.target.files[0]);
+addEventListener('dragover',e=>e.preventDefault());addEventListener('drop',e=>{e.preventDefault();e.dataTransfer.files[0]&&load(e.dataTransfer.files[0])});
+</script></body></html>
